@@ -6,6 +6,9 @@ Python is needed once per checkpoint for export; sequencing itself runs in C++.
 The main MegaPX executable also accepts `--sequence` when built with
 `MEGAPX_WITH_CASCADIA=ON`.
 
+For the GoogleTests, coverage commands and the end-to-end search test, see the
+[MegaPX testing guide](../README.md#tests).
+
 ## Build the standalone sequencer
 
 **Linux x86_64 and ARM64 automatic setup.** Run this block from the MegaPX repository root. The standalone build
