@@ -319,10 +319,11 @@ class HIBF
          * @param referenceLengths number of k-mers of each indexed reference.
          * @param assignedPeptides main output stream (default layout).
          * @param outputFile prefix for the reference and peptide reports.
+         * @param threads number of threads for the EM.
          * @throws None.
          * @return None.
          */
-        void writeEMAssignment(const std::vector<std::vector<PeptideCandidate>>& candidates, const std::vector<std::vector<uint64_t>>& queries, const std::vector<uint64_t>& queryFileIndex, const std::vector<std::string>& queryIds, const std::vector<std::string>& headers, const std::vector<uint64_t>& referenceLengths, std::ofstream& assignedPeptides, const std::string& outputFile);
+        void writeEMAssignment(const std::vector<std::vector<PeptideCandidate>>& candidates, const std::vector<std::vector<uint64_t>>& queries, const std::vector<uint64_t>& queryFileIndex, const std::vector<std::string>& queryIds, const std::vector<std::string>& headers, const std::vector<uint64_t>& referenceLengths, std::ofstream& assignedPeptides, const std::string& outputFile, uint8_t threads = 1);
         
 	// Protected member variables and methods:
 	protected:

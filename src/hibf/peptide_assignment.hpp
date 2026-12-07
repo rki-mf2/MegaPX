@@ -28,6 +28,7 @@ struct AssignmentParams
     double pseudoCount{0.1};        ///< Added to unique counts when initialising abundances.
     double tolerance{1e-6};         ///< Stop when no abundance changes more than this.
     uint32_t maxIterations{1000u};  ///< Upper bound on EM iterations.
+    int threads{1};                 ///< Threads for the E-step (results do not depend on it).
 };
 
 /*
@@ -138,29 +139,48 @@ inline AssignmentResult assignPeptidesEM(const std::vector<std::vector<PeptideCa
     }
     for (auto& value : pi) value /= total;
 
-    result.queryPosteriors.assign(numberOfQueries, {});
+    // Unique peptides always go to their group; only shared peptides are iterated.
+    // Shared candidates are stored flat: entries offsets[i] .. offsets[i + 1] belong to sharedQueries[i].
+    std::vector<uint64_t> sharedQueries, offsets{0u}, entryGroup;
+    std::vector<double> entryWeight;
+    for (uint64_t q = 0; q < numberOfQueries; ++q)
+    {
+        if (queryGroups[q].size() < 2) continue;
+        sharedQueries.push_back(q);
+        for (const auto& [g, weight] : queryGroups[q])
+        {
+            entryGroup.push_back(g);
+            entryWeight.push_back(weight);
+        }
+        offsets.push_back(entryGroup.size());
+    }
+    std::vector<double> entryPosterior(entryGroup.size(), 0.0);
+    const int64_t numberOfShared = static_cast<int64_t>(sharedQueries.size());
+
     std::vector<double> expected(numberOfGroups, 0.0);
     for (result.iterations = 1; result.iterations <= params.maxIterations; ++result.iterations)
     {
-        std::fill(expected.begin(), expected.end(), 0.0);
+        for (uint64_t g = 0; g < numberOfGroups; ++g)
+            expected[g] = static_cast<double>(result.uniquePeptides[g]);
 
-        // E-step: share every peptide among its groups.
-        for (uint64_t q = 0; q < numberOfQueries; ++q)
+        // E-step: share every shared peptide among its groups (independent per peptide).
+        #pragma omp parallel for schedule(static) num_threads(std::max(params.threads, 1))
+        for (int64_t i = 0; i < numberOfShared; ++i)
         {
-            auto& posteriors = result.queryPosteriors[q];
-            posteriors.clear();
             double sum{0.0};
-            for (const auto& [g, weight] : queryGroups[q])
+            for (uint64_t e = offsets[i]; e < offsets[i + 1]; ++e)
             {
-                posteriors.emplace_back(g, pi[g] * weight);
-                sum += pi[g] * weight;
+                entryPosterior[e] = pi[entryGroup[e]] * entryWeight[e];
+                sum += entryPosterior[e];
             }
-            for (auto& [g, posterior] : posteriors)
-            {
-                posterior = sum > 0.0 ? posterior / sum : 1.0 / static_cast<double>(posteriors.size());
-                expected[g] += posterior;
-            }
+            const double size = static_cast<double>(offsets[i + 1] - offsets[i]);
+            for (uint64_t e = offsets[i]; e < offsets[i + 1]; ++e)
+                entryPosterior[e] = sum > 0.0 ? entryPosterior[e] / sum : 1.0 / size;
         }
+
+        // Summed in a fixed order, so the result is the same for any number of threads.
+        for (uint64_t e = 0; e < entryGroup.size(); ++e)
+            expected[entryGroup[e]] += entryPosterior[e];
 
         // M-step: new peptide fractions.
         double change{0.0};
@@ -174,6 +194,13 @@ inline AssignmentResult assignPeptidesEM(const std::vector<std::vector<PeptideCa
     }
     result.iterations = std::min(result.iterations, params.maxIterations);
     result.expectedPeptides = expected;
+
+    result.queryPosteriors.assign(numberOfQueries, {});
+    for (uint64_t q = 0; q < numberOfQueries; ++q)
+        if (queryGroups[q].size() == 1) result.queryPosteriors[q].emplace_back(queryGroups[q][0].first, 1.0);
+    for (int64_t i = 0; i < numberOfShared; ++i)
+        for (uint64_t e = offsets[i]; e < offsets[i + 1]; ++e)
+            result.queryPosteriors[sharedQueries[i]].emplace_back(entryGroup[e], entryPosterior[e]);
 
     // Final assignment of each peptide.
     result.assignedPeptides.assign(numberOfGroups, 0u);
