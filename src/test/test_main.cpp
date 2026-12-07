@@ -25,6 +25,7 @@
 #include "../megax_util/evaluation.hpp"
 #include "../megax_util/peptide_simulation.hxx"
 #include "../megax_util/tax_classification.hxx"
+#include "../hibf/hibf_util.hpp"
 
 namespace AminoAcidsProcessing
 {
@@ -338,6 +339,94 @@ void test_mutate_statistics(std::filesystem::path const & root)
 
 } // namespace
 
+void test_em_assignment()
+{
+    // References 0 and 1 have length 100; 2 and 3 share identical evidence.
+    std::vector<uint64_t> lengths{100, 100, 100, 100};
+    std::vector<std::vector<PeptideCandidate>> candidates{
+        {{0, 3}}, {{0, 3}}, {{0, 3}}, {{0, 3}},   // unique to reference 0
+        {{0, 3}, {1, 3}},                         // shared, reference 1 has no unique evidence
+        {{2, 3}, {3, 3}},                         // indistinguishable references 2 and 3
+        {}                                        // no hit
+    };
+    std::vector<uint64_t> kmers(candidates.size(), 3);
+
+    auto result = assignPeptidesEM(candidates, kmers, lengths);
+
+    require_equal(result.groupMembers.size(), std::size_t{3}, "References 2 and 3 should form one group");
+    require_equal(result.referenceGroup[2], result.referenceGroup[3], "Indistinguishable references share a group");
+    const auto groupA = result.referenceGroup[0];
+    const auto groupB = result.referenceGroup[1];
+    require_equal(result.uniquePeptides[groupA], uint64_t{4}, "Reference 0 has four unique peptides");
+    require_equal(result.sharedPeptides[groupB], uint64_t{1}, "Reference 1 only has the shared peptide");
+    require_equal(result.queryAssignment[4], groupA, "Shared peptide should move to the reference with unique support");
+    require(result.expectedPeptides[groupB] < 0.01, "Reference without unique support should lose the shared peptide");
+    require_equal(result.queryAssignment[5], result.referenceGroup[2], "Peptide of a group is unique to that group");
+    require_equal(result.queryAssignment[6], AssignmentResult::unassigned, "Peptide without candidates stays unassigned");
+
+    double abundanceSum{0.0};
+    for (auto value : result.abundance) abundanceSum += value;
+    require(std::abs(abundanceSum - 1.0) < 1e-9, "Abundances should sum to one");
+
+    // Two references with equal support split a shared peptide and leave it ambiguous.
+    std::vector<std::vector<PeptideCandidate>> tie{{{0, 3}}, {{1, 3}}, {{0, 3}, {1, 3}}};
+    auto tieResult = assignPeptidesEM(tie, std::vector<uint64_t>(3, 3), std::vector<uint64_t>{100, 100});
+    require_equal(tieResult.queryAssignment[2], AssignmentResult::unassigned, "Equal support should leave the peptide ambiguous");
+}
+
+void test_multi_indexing_assignment(std::filesystem::path const & root)
+{
+    auto matrix = std::string{MEGAPX_REPO_DIR} + "/data/matrix/blosum62";
+    auto reference = root / "mi_reference.fasta";
+    auto blacklist = root / "mi_blacklist.txt";
+    auto queries = root / "mi_queries.fasta";
+    {
+        std::ofstream fasta{reference};
+        fasta << ">P1\nACDEFGHIKLMNPQRSTVWY\n>BLOCKED_middle\nMMMMMMMMMMMMMMMMMMMM\n>P2\nWYVTSRQPNMLKIHGFEDCA\n"
+              << ">P1_copy\nACDEFGHIKLMNPQRSTVWY\n>BLOCKED_last\nKKKKKKKKKKKKKKKKKKKK\n";
+        std::ofstream list{blacklist};
+        list << "BLOCKED\n";
+        std::ofstream query{queries};
+        query << ">q0\nACDEFGH\n>q1_short\nACD\n>q2\nWYVTSRQ\n>q3\nDEFGHIK\n";
+    }
+
+    for (uint64_t splitSize : {1u, 2u, 1000u})
+    {
+        auto output = root / ("mi_default_" + std::to_string(splitSize) + ".log");
+        HIBF hibf;
+        hibf.multiIndexing(matrix, blacklist.string(), reference.string(), queries.string(), 5, 100, 1, false, 0, 2,
+                           splitSize, output.string(), 1.0, 1, "default");
+
+        auto lines = read_lines(output);
+        require_equal(lines.size(), std::size_t{3}, "Every indexed reference, including the last one, should be reported");
+        require(lines[0].rfind("P1 \t 2\t4\t", 0) == 0, "P1: two of four query records (got " + lines[0] + ")");
+        require(lines[1].rfind("P2 \t 1\t4\t", 0) == 0, "P2 follows P1 after the blacklisted entry (got " + lines[1] + ")");
+        require(lines[2].rfind("P1_copy \t 2\t4\t", 0) == 0, "P1_copy keeps its own header (got " + lines[2] + ")");
+
+        auto summary = read_lines(output.string() + "_query_summary.tsv");
+        std::vector<std::string> expected{"query_index\tn_hit_references", "0\t2", "1\t0", "2\t1", "3\t2"};
+        require(summary == expected, "Query summary should list every query record in FASTA order");
+    }
+
+    auto output = root / "mi_em.log";
+    HIBF hibf;
+    hibf.multiIndexing(matrix, blacklist.string(), reference.string(), queries.string(), 5, 100, 1, false, 0, 2,
+                       1000, output.string(), 1.0, 1, "EM");
+
+    auto lines = read_lines(output);
+    require_equal(lines.size(), std::size_t{3}, "EM output keeps one line per reference");
+    require(lines[0].rfind("P1 \t 1\t4\t", 0) == 0, "Identical P1 and P1_copy share their peptides (got " + lines[0] + ")");
+    require(lines[1].rfind("P2 \t 1\t4\t", 0) == 0, "P2 keeps its unique peptide (got " + lines[1] + ")");
+
+    auto report = read_lines(output.string() + "_reference_report.tsv");
+    require_equal(report.size(), std::size_t{4}, "Reference report lists the three references with hits");
+    auto assignments = read_lines(output.string() + "_peptide_assignments.tsv");
+    require_equal(assignments.size(), std::size_t{5}, "Peptide report lists every query record");
+    require(assignments[2].find("\tskipped") != std::string::npos, "The short peptide is reported as skipped");
+    require(assignments[1].rfind("0\tq0\t3\t2\t", 0) == 0, "q0 hits both copies of P1 (got " + assignments[1] + ")");
+    require(assignments[1].find("\tunique") != std::string::npos, "q0 is unique to the P1 group");
+}
+
 int main()
 {
     auto root = temp_root();
@@ -355,7 +444,9 @@ int main()
         {"peptide_simulation", [&] { test_peptide_simulation(root); }},
         {"tax_classification", [&] { test_tax_classification(root); }},
         {"mutate_behaviour", [] { test_mutate_behaviour(); }},
-        {"mutate_statistics", [&] { test_mutate_statistics(root); }}
+        {"mutate_statistics", [&] { test_mutate_statistics(root); }},
+        {"em_assignment", [] { test_em_assignment(); }},
+        {"multi_indexing_assignment", [&] { test_multi_indexing_assignment(root); }}
     };
 
     std::size_t failed{0};

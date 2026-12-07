@@ -94,6 +94,8 @@ struct CmdArguments
 
 	double threshold {0.75};
 	uint8_t droppedLength {1u};
+	std::string assignmentMode
+	{"default"};
 
 	
 };
@@ -228,6 +230,7 @@ void initializeArgumentParser(argument_parser &MegaXParser, CmdArguments &args)
 	MegaXParser.add_option(args.threshold, 'D', "threshold", "Mapping threshold to assign query as part of sequence.");
 	MegaXParser.add_option(args.taxClassificationFile, 'T', "taxClassificationFile", "Output file name for strain level classification.");
 	MegaXParser.add_option(args.blackListFile, 'b', "blackListFile", "Path to black list file.");
+	MegaXParser.add_option(args.assignmentMode, '\0', "assignment-mode", "multi_indexing peptide assignment: default counts a peptide for every passing reference, EM resolves shared peptides.", option_spec::standard, value_list_validator{"default", "EM"});
 	
 }
 
@@ -464,7 +467,7 @@ void runProgram(CmdArguments &args)
 	{
 		HIBF MultiIndexingObj;
 		MultiIndexingObj.multiIndexing(args.matrixFilePath, args.blackListFile, args.sequenceFilePath, args.queryFileName, args.qMerSize, args.minScore,
-		 args.numberOfThreads, args.minimiser, args.windowSize, args.numberOfHashFunctions, args.maxUserBins, args.filterFileName, args.threshold, args.droppedLength);
+		 args.numberOfThreads, args.minimiser, args.windowSize, args.numberOfHashFunctions, args.maxUserBins, args.filterFileName, args.threshold, args.droppedLength, args.assignmentMode);
     }
     
 }
