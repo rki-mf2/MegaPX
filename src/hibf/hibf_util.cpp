@@ -902,9 +902,21 @@ void HIBF::multiIndexing(const std::string& matrixFilePath, const std::string& b
     // EM mode: references passing the threshold for each query, collected over all IBFs.
     std::vector<std::vector<PeptideCandidate>> candidates(useEM ? numberOfSearchedQueries : 0);
 
+    // References of the current IBF, mutated together in parallel.
+    std::vector<std::string> pendingSequences;
+    const int numberOfThreads = std::max<int>(threads, 1);
+
     auto processSplit = [&]()
     {
         currentIBF += 1;
+
+        // One reference per thread; each reference is mutated serially (no nested parallelism).
+        userBins.assign(pendingSequences.size(), {});
+        #pragma omp parallel for schedule(dynamic) num_threads(numberOfThreads)
+        for (size_t i = 0; i < pendingSequences.size(); ++i)
+            userBins[i] = mutate.mutateSingleSequenceHashes(kMerSize, pendingSequences[i], minScore, 1, minimiser, windowSize);
+        pendingSequences.clear();
+
         const uint64_t currentInsertedSequences = userBins.size();
         std::vector<std::vector<uint8_t>> resultsVector(numberOfSearchedQueries, std::vector<uint8_t>(currentInsertedSequences, 0));
         seqan3::debug_stream << "[INFO] Building IBF number: "<< currentIBF << " || (" << currentInsertedSequences << " bins)" << '\n';
@@ -913,51 +925,51 @@ void HIBF::multiIndexing(const std::string& matrixFilePath, const std::string& b
         userBins.clear();
         seqan3::debug_stream << "[INFO] Start querying the de-novo sequences." << '\n';
         seqan3::debug_stream << "[INFO] Query assignment will start with: " << beforeInsertedSequences << '\n';
-        auto agent = IBF.counting_agent();
-        uint64_t queryIDX {0u};
-
-        for (auto& query : queries)
+        // Queries are independent: each thread uses its own counting agent and writes only its own rows.
+        #pragma omp parallel num_threads(numberOfThreads)
         {
+            auto agent = IBF.counting_agent();
 
-            uint64_t numberOfKMers = (query.size());
-            uint64_t content = static_cast<int>(std::floor(threshold * numberOfKMers));
-            auto counts = agent.bulk_count(query);
-            uint64_t referenceID {0u};
+            #pragma omp for schedule(dynamic, 256)
+            for (uint64_t queryIDX = 0; queryIDX < numberOfSearchedQueries; ++queryIDX)
+            {
+                const auto& query = queries[queryIDX];
+                uint64_t numberOfKMers = (query.size());
+                uint64_t content = static_cast<int>(std::floor(threshold * numberOfKMers));
+                auto counts = agent.bulk_count(query);
+                uint64_t referenceID {0u};
+                int hitCount {0};
 
-            for (const auto & count : counts){
-                if (count >= content)
-                    {
-                        resultsVector[queryIDX][referenceID] = 1;
-                        if (useEM && count > 0) candidates[queryIDX].push_back({beforeInsertedSequences + referenceID, static_cast<uint64_t>(count)});
-                    }
-                    else
-                    {
-                        resultsVector[queryIDX][referenceID] = 0;
-                    }
-                referenceID += 1;
+                for (const auto & count : counts){
+                    if (count >= content)
+                        {
+                            resultsVector[queryIDX][referenceID] = 1;
+                            hitCount += 1;
+                            if (useEM && count > 0) candidates[queryIDX].push_back({beforeInsertedSequences + referenceID, static_cast<uint64_t>(count)});
+                        }
+                        else
+                        {
+                            resultsVector[queryIDX][referenceID] = 0;
+                        }
+                    referenceID += 1;
+                }
+                totalQueryHits[queryIDX] += hitCount; // accumulate global hits
             }
-            queryIDX += 1;        
         }
 
         seqan3::debug_stream << "[INFO] Processing results vector .... " << '\n';
 
-        // === Accumulate per-query hit counts across all IBFs ===
-        for (size_t q = 0; q < resultsVector.size(); ++q)
-        {
-            int hitCount = std::accumulate(resultsVector[q].begin(), resultsVector[q].end(), 0);
-            totalQueryHits[q] += hitCount; // accumulate global hits
-        }
-
         if (!useEM)
         {
+            // Row by row, so every query row is read once in memory order.
+            std::vector<uint64_t> bits(currentInsertedSequences, 0u);
+            for (const auto& row : resultsVector)
+                for (uint64_t col = 0; col < currentInsertedSequences; ++col)
+                    bits[col] += row[col];
+
             for (uint64_t col = 0; col < currentInsertedSequences; ++col)
             {
-                uint64_t bits {0u};
-                for (uint64_t row = 0; row < numberOfSearchedQueries; ++row)
-                {
-                    bits += resultsVector[row][col];
-                }
-                assignedPeptides << (headers[beforeInsertedSequences + col]) << " \t " << static_cast<double>(bits) << "\t" << numberOfSearchedQueries << "\t" << (static_cast<double>(bits)/numberOfSearchedQueries)*100 << "\n";
+                assignedPeptides << (headers[beforeInsertedSequences + col]) << " \t " << static_cast<double>(bits[col]) << "\t" << numberOfSearchedQueries << "\t" << (static_cast<double>(bits[col])/numberOfSearchedQueries)*100 << "\n";
             }
             seqan3::debug_stream << "[INFO] Writing results vector to file: " << outputFile << '\n';
         }
@@ -995,15 +1007,14 @@ void HIBF::multiIndexing(const std::string& matrixFilePath, const std::string& b
         
         std::string sequence;
         for (auto const & c : seq) sequence += seqan3::to_char(c);
-        std::vector<uint64_t> userBin = mutate.mutateSingleSequenceHashes(kMerSize, sequence, minScore, threads, minimiser, windowSize);
-        userBins.push_back(userBin);
+        pendingSequences.push_back(std::move(sequence));
 
-        if (userBins.size() == splitSize) processSplit();
+        if (pendingSequences.size() == splitSize) processSplit();
     }
     // Last, partially filled IBF.
-    if (!userBins.empty()) processSplit();
+    if (!pendingSequences.empty()) processSplit();
 
-    if (useEM) this->writeEMAssignment(candidates, queries, queryFileIndex, queryIds, headers, referenceLengths, assignedPeptides, outputFile);
+    if (useEM) this->writeEMAssignment(candidates, queries, queryFileIndex, queryIds, headers, referenceLengths, assignedPeptides, outputFile, threads);
 
     // === After all IBFs processed: write cumulative query summary ===
     int totalUniqueQueries = 0;
@@ -1025,7 +1036,7 @@ void HIBF::multiIndexing(const std::string& matrixFilePath, const std::string& b
 void HIBF::writeEMAssignment(const std::vector<std::vector<PeptideCandidate>>& candidates, const std::vector<std::vector<uint64_t>>& queries,
                              const std::vector<uint64_t>& queryFileIndex, const std::vector<std::string>& queryIds,
                              const std::vector<std::string>& headers, const std::vector<uint64_t>& referenceLengths,
-                             std::ofstream& assignedPeptides, const std::string& outputFile)
+                             std::ofstream& assignedPeptides, const std::string& outputFile, uint8_t threads)
 {
     seqan3::debug_stream << "[INFO] Resolving shared peptides with EM..." << '\n';
 
@@ -1034,6 +1045,7 @@ void HIBF::writeEMAssignment(const std::vector<std::vector<PeptideCandidate>>& c
     for (const auto& query : queries) queryKmers.push_back(query.size());
 
     AssignmentParams params;
+    params.threads = threads;
     AssignmentResult result = assignPeptidesEM(candidates, queryKmers, referenceLengths, params);
     const uint64_t numberOfSearchedQueries = queries.size();
 

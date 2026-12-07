@@ -843,6 +843,8 @@ std::vector<uint64_t> Mutate::mutateSingleSequenceHashes(uint8_t qMerSize, const
     std::sort(userBin.begin(), userBin.end());
         auto uniqueValues = std::unique(userBin.begin(), userBin.end());
         userBin.erase(uniqueValues, userBin.end());
+        // Atomic: multi_indexing mutates several sequences in parallel.
+        #pragma omp atomic
         this->totalNumberOfQMers += userBin.size();
 
         if(minimiser){
