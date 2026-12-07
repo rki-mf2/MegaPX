@@ -378,7 +378,7 @@ User parameters
 -f Query file name.
 -q K-mer size.
 -s Minimum mutation score.
--t Number of building threads.
+-t Number of threads (reference mutation, peptide counting and EM run in parallel).
 -Z Use minimizer in one level (bool value).
 -w Window size is for minimizer computation and is valid only with -Z true.
 -a Number of hash functions.
@@ -436,10 +436,11 @@ peptides per reference; members of a group share the group's value equally. `EM`
 | File | Content |
 |---|---|
 | `<F>_reference_report.tsv` | Group, reference, group size, unique/shared peptides, EM expected and confidently assigned peptides (posterior ≥ 0.9), length-normalised abundance |
-| `<F>_peptide_assignments.tsv` | Per searched peptide: candidate groups (`group:k-mer count:posterior`), assigned group (`-1` if none), posterior, status (`unique`, `resolved`, `ambiguous`, `no_hit`) |
+| `<F>_peptide_assignments.tsv` | Per query peptide: candidate groups (`group:k-mer count:posterior`), assigned group (`-1` if none), posterior, status (`unique`, `resolved`, `ambiguous`, `no_hit`, `skipped`) |
 
-In both modes the percentage in `-F` is relative to the searched peptides (peptides shorter than
-`k + x` are skipped), and `query_index` in `<F>_query_summary.tsv` is the peptide's position in the query FASTA.
+In both modes the percentage in `-F` is relative to all peptides in the query FASTA. Peptides shorter
+than `k + x` are skipped: they count in the total but never hit a reference. `<F>_query_summary.tsv`
+has one row per query peptide in FASTA order (`query_index` is the 0-based position).
 Example use case: 
 ```
 ./megapx multi_indexing -m blosum62 -b blacklist.txt -i input_references.fasta -f input_peptides.fasta -q 5 -s 100 -t 15 -Z 0 -a 2 -M 1000 -F output.log -D 0.85

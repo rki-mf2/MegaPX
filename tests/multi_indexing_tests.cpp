@@ -1,6 +1,8 @@
 #include "hibf_util.hpp"
 #include "test_directory.hpp"
 #include <gtest/gtest.h>
+#include <map>
+#include <sstream>
 
 class MultiIndexing : public ::testing::Test {
 protected:
@@ -89,4 +91,59 @@ TEST_F(MultiIndexing, EmptyQueryFileProducesZeroReferenceCoverage) {
     search(1);
     EXPECT_EQ(read_file(report), "ref \t 0\t0\t0\n");
     EXPECT_EQ(read_file(report.string() + "_query_summary.tsv"), "query_index\tn_hit_references\n");
+}
+
+TEST_F(MultiIndexing, SplitSizeZeroIsTreatedAsOne) {
+    std::ofstream(refs) << ">first\nACDEFGHI\n>second\nKLMNPQRS\n";
+    std::ofstream(queries) << ">peptide\nACDEF\n";
+    std::ofstream{blacklist};
+    search(0);
+    EXPECT_EQ(read_file(report), "first \t 1\t1\t100\nsecond \t 0\t1\t0\n");
+}
+
+TEST_F(MultiIndexing, EmResolvesSharedPeptidesAndReportsEveryQuery) {
+    // A and A_copy are identical; B only shares ACDEF with them; C and D share RSTVW equally.
+    std::ofstream(refs) << ">A\nACDEFGHIK\n>A_copy\nACDEFGHIK\n>B\nACDEFMNPQ\n>C\nRSTVWYEEE\n>D\nRSTVWYQQQ\n";
+    std::ofstream(queries) << ">only_A\nDEFGH\n>A_or_B\nACDEF\n>only_C\nVWYEE\n>only_D\nVWYQQ\n"
+                              ">C_or_D\nRSTVW\n>short\nAC\n>missing\nWWWWW\n";
+    std::ofstream{blacklist};
+    for (uint8_t threads : {1, 2}) {
+        SCOPED_TRACE(int(threads));
+        HIBF index;
+        index.multiIndexing(MEGAPX_MATRIX, blacklist.string(), refs.string(), queries.string(),
+                            3, 100, threads, false, 3, 2, 2, report.string(), 1.0, 0, "EM");
+
+        std::vector<std::string> status;
+        std::istringstream peptides(read_file(report.string() + "_peptide_assignments.tsv"));
+        std::string line;
+        std::getline(peptides, line);
+        while (std::getline(peptides, line)) status.push_back(line.substr(line.rfind('\t') + 1));
+        EXPECT_EQ(status, (std::vector<std::string>{"unique", "resolved", "unique", "unique", "ambiguous", "skipped", "no_hit"}));
+
+        std::istringstream references(read_file(report.string() + "_reference_report.tsv"));
+        std::map<std::string, std::pair<std::string, std::string>> groupOf;  // id -> (group, group size)
+        std::getline(references, line);
+        while (std::getline(references, line)) {
+            std::istringstream fields(line);
+            std::string group, index, id, size;
+            std::getline(fields, group, '\t'); std::getline(fields, index, '\t');
+            std::getline(fields, id, '\t'); std::getline(fields, size, '\t');
+            groupOf[id] = {group, size};
+        }
+        EXPECT_EQ(groupOf["A"], groupOf["A_copy"]);
+        EXPECT_EQ(groupOf["A"].second, "2");
+        EXPECT_NE(groupOf["A"].first, groupOf["B"].first);
+
+        std::istringstream main(read_file(report));
+        std::map<std::string, double> expected;
+        while (std::getline(main, line)) {
+            const auto split = line.find(" \t ");
+            expected[line.substr(0, split)] = std::stod(line.substr(split + 3));
+        }
+        ASSERT_EQ(expected.size(), 5u);
+        EXPECT_NEAR(expected["A"], 1.0, 1e-3);      // two peptides shared by the two identical copies
+        EXPECT_NEAR(expected["B"], 0.0, 1e-3);      // loses ACDEF to A
+        EXPECT_NEAR(expected["C"], 1.5, 1e-3);      // unique peptide plus half of RSTVW
+        EXPECT_NEAR(expected["D"], 1.5, 1e-3);
+    }
 }
