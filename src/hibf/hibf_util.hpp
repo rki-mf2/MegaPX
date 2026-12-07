@@ -16,6 +16,7 @@
 #include <seqan3/io/sequence_file/all.hpp>
 
 #include "mutate.hpp"
+#include "peptide_assignment.hpp"
 #include <omp.h>
 #include <filesystem>
 #include <bitset>
@@ -301,10 +302,27 @@ class HIBF
          * @param outputFile output file for sroting the results. 
          * @param blackList input file contains the blacklist references.
          * @param threshold assignment threshold.
+         * @param assignmentMode "default" counts a peptide for every passing reference, "EM" resolves shared peptides.
 		 * @throws std::runtime_error.
 		 * @return None.
          */
-        void multiIndexing(const std::string& matrixFilePath, const std::string& blackList, const std::string& inputFastaFile, const std::string& queryFileName, uint8_t kMerSize, int minScore, uint8_t threads, bool minimiser, uint8_t windowSize, uint64_t numberOfHashFunctionsIn, uint64_t splitSize, const std::string& outputFile, double threshold, uint8_t droppedLength);
+        void multiIndexing(const std::string& matrixFilePath, const std::string& blackList, const std::string& inputFastaFile, const std::string& queryFileName, uint8_t kMerSize, int minScore, uint8_t threads, bool minimiser, uint8_t windowSize, uint64_t numberOfHashFunctionsIn, uint64_t splitSize, const std::string& outputFile, double threshold, uint8_t droppedLength, const std::string& assignmentMode = "default");
+
+        /*
+         * @fn writeEMAssignment
+         * @brief resolve the collected candidates with EM and write the assignment reports.
+         * @param candidates references passing the threshold for each query record.
+         * @param queries k-mer hashes of each query record (empty if skipped).
+         * @param queryIds FASTA identifier of each query record.
+         * @param headers identifier of each indexed reference.
+         * @param referenceLengths number of k-mers of each indexed reference.
+         * @param assignedPeptides main output stream (default layout).
+         * @param outputFile prefix for the reference and peptide reports.
+         * @param threads number of threads for the EM.
+         * @throws None.
+         * @return None.
+         */
+        void writeEMAssignment(const std::vector<std::vector<PeptideCandidate>>& candidates, const std::vector<std::vector<uint64_t>>& queries, const std::vector<std::string>& queryIds, const std::vector<std::string>& headers, const std::vector<uint64_t>& referenceLengths, std::ofstream& assignedPeptides, const std::string& outputFile, uint8_t threads = 1);
         
 	// Protected member variables and methods:
 	protected:
