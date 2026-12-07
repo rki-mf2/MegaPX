@@ -399,13 +399,13 @@ void test_multi_indexing_assignment(std::filesystem::path const & root)
 
         auto lines = read_lines(output);
         require_equal(lines.size(), std::size_t{3}, "Every indexed reference, including the last one, should be reported");
-        require(lines[0].rfind("P1 \t 2\t3\t", 0) == 0, "P1: two of three searched peptides (got " + lines[0] + ")");
-        require(lines[1].rfind("P2 \t 1\t3\t", 0) == 0, "P2 follows P1 after the blacklisted entry (got " + lines[1] + ")");
-        require(lines[2].rfind("P1_copy \t 2\t3\t", 0) == 0, "P1_copy keeps its own header (got " + lines[2] + ")");
+        require(lines[0].rfind("P1 \t 2\t4\t", 0) == 0, "P1: two of four query records (got " + lines[0] + ")");
+        require(lines[1].rfind("P2 \t 1\t4\t", 0) == 0, "P2 follows P1 after the blacklisted entry (got " + lines[1] + ")");
+        require(lines[2].rfind("P1_copy \t 2\t4\t", 0) == 0, "P1_copy keeps its own header (got " + lines[2] + ")");
 
         auto summary = read_lines(output.string() + "_query_summary.tsv");
-        std::vector<std::string> expected{"query_index\tn_hit_references", "0\t2", "2\t1", "3\t2"};
-        require(summary == expected, "Query summary should use FASTA positions and leave out skipped peptides");
+        std::vector<std::string> expected{"query_index\tn_hit_references", "0\t2", "1\t0", "2\t1", "3\t2"};
+        require(summary == expected, "Query summary should list every query record in FASTA order");
     }
 
     auto output = root / "mi_em.log";
@@ -415,13 +415,14 @@ void test_multi_indexing_assignment(std::filesystem::path const & root)
 
     auto lines = read_lines(output);
     require_equal(lines.size(), std::size_t{3}, "EM output keeps one line per reference");
-    require(lines[0].rfind("P1 \t 1\t3\t", 0) == 0, "Identical P1 and P1_copy share their peptides (got " + lines[0] + ")");
-    require(lines[1].rfind("P2 \t 1\t3\t", 0) == 0, "P2 keeps its unique peptide (got " + lines[1] + ")");
+    require(lines[0].rfind("P1 \t 1\t4\t", 0) == 0, "Identical P1 and P1_copy share their peptides (got " + lines[0] + ")");
+    require(lines[1].rfind("P2 \t 1\t4\t", 0) == 0, "P2 keeps its unique peptide (got " + lines[1] + ")");
 
     auto report = read_lines(output.string() + "_reference_report.tsv");
     require_equal(report.size(), std::size_t{4}, "Reference report lists the three references with hits");
     auto assignments = read_lines(output.string() + "_peptide_assignments.tsv");
-    require_equal(assignments.size(), std::size_t{4}, "Peptide report lists the three searched peptides");
+    require_equal(assignments.size(), std::size_t{5}, "Peptide report lists every query record");
+    require(assignments[2].find("\tskipped") != std::string::npos, "The short peptide is reported as skipped");
     require(assignments[1].rfind("0\tq0\t3\t2\t", 0) == 0, "q0 hits both copies of P1 (got " + assignments[1] + ")");
     require(assignments[1].find("\tunique") != std::string::npos, "q0 is unique to the P1 group");
 }

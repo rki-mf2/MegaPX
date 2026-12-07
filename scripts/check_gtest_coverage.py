@@ -19,6 +19,7 @@ SEQUENCE_FILES = (
 # functions called by multi_indexing, including their lambdas and cold paths.
 SEARCH_FILES = {
     "hibf/multi_indexing.cpp": (),
+    "hibf/peptide_assignment.hpp": (),
     "hibf/hibf_util.cpp": ("HIBF::HIBF", "HIBF::~HIBF", "HIBF::buildSingleIBF", "HIBF::computeBinSizeIBF"),
     "hibf/hibf_util.hpp": ("HIBF::loadBlackList",),
     "mutate/mutate.cpp": ("Mutate::Mutate", "Mutate::~Mutate", "Mutate::loadMatrix",
