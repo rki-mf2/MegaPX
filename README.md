@@ -68,18 +68,59 @@ The executable will be built in `path/to/MegaPX/build/main/`
 Users can also download the binary pre-built version: [Linux x86_64](https://github.com/lutfia95/MegaPX/releases/download/v.0.5.4/megapx-Linux_x64.tar.gz).    
 Run: `tar -xzvf megapx-Linux_x64.tar.gz`    
 ## <a name="tests"></a>Tests
-Build the test target and run the full test suite with CTest from the build directory:
+
+Run these commands from the repository root. CMake uses an installed GoogleTest
+or fetches v1.15.2. The sequencing tests create a small TorchScript model locally.
+
+```bash
+cmake -S src -B build
+cmake --build build --target megapx megapx_tests multi_indexing_tests -j 2
+ctest --test-dir build --output-on-failure
+
+cmake -S src_libtorch -B build_libtorch -DCMAKE_BUILD_TYPE=Release \
+  -DMEGAPX_TEST_SEARCH_EXECUTABLE="$PWD/build/main/megapx"
+cmake --build build_libtorch -j 2
+ctest --test-dir build_libtorch --output-on-failure
 ```
-mkdir -p build
-cd build
-cmake ../src
-cmake --build . --target megapx_tests
-ctest --output-on-failure
+
+The end-to-end test sequences the tiny mzML fixture, passes the accepted peptide to
+the built MegaPX executable, and checks both the reference hit and the per-query
+summary. To run just this test, use
+`ctest --test-dir build_libtorch -R SearchesAcceptedPeptide --output-on-failure`.
+A standalone sequencer build can omit `MEGAPX_TEST_SEARCH_EXECUTABLE`. For macOS
+or a local Torch installation, supply the [LibTorch SDK path](src_libtorch/README.md#build-the-standalone-sequencer).
+
+### GoogleTest coverage
+
+Each component has a **95% executable-line coverage** gate. The checker runs
+only that component's GoogleTests with fresh counters and prints the covered
+and total lines per source file.
+
+| Component | Production code measured | Test cases |
+| --- | --- | --- |
+| Sequencing | CLI pipeline, mzML reader, peptide tokenizer, TorchScript forward and decoding, output formatting and run statistics | [Sequencing, output files and search handoff](tests/sequence_tests.cpp), [spectra, tensors and peptides](tests/sequence_data_tests.cpp) |
+| Multiindexing | Search batches and report generation, including the shared matrix, substitution, hashing, minimiser, blacklist and IBF functions used by `multi_indexing` | [Reference assignments, score cutoffs and per-query counts](tests/multi_indexing_tests.cpp) |
+
+To reproduce the gates on Linux, use GCC 14 and its matching gcov for search,
+Clang and its matching LLVM tools for sequencing, and Python 3.9 or later.
+
+```bash
+cmake -S src -B build-search -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_C_COMPILER=gcc-14 \
+  -DCMAKE_CXX_FLAGS=--coverage -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" \
+  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF
+cmake --build build-search --target multi_indexing_tests megapx -j 2
+python3 scripts/check_gtest_coverage.py multi_indexing build-search --gcov gcov-14
+
+cmake -S src_libtorch -B build-sequence -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-O0 \
+  -DCMAKE_CXX_FLAGS="-fprofile-instr-generate -fcoverage-mapping" \
+  -DMEGAPX_TEST_SEARCH_EXECUTABLE="$PWD/build-search/main/megapx"
+cmake --build build-sequence --target sequence_tests -j 2
+python3 scripts/check_gtest_coverage.py sequence build-sequence
 ```
-If you want to run only the MegaPX unit test binary directly:
-```
-./test/megapx_tests
-```
+
+The [CMake workflow](.github/workflows/cmake-single-platform.yml) runs both gates.
+The [coverage checker](scripts/check_gtest_coverage.py) lists the source files and shared search functions in the denominator.
 
 ### Sequencer tests and CI
 
@@ -320,9 +361,16 @@ candidates.
 |[**classification**](#classification)                                     |Normalize sequences on species level (used for refSeqViral)     |
 |[**multi_indexing**](#multi_indexing)                                     |Run multi-indexing search, builds set of IBFs for the input     |
 
-### Mulit-Indexing
-If running the easy-assignment of peptides without any other algorithm, we recommend using `multi_indexing`
-User parameters: 
+### <a name="multi_indexing"></a>MegaPX multi_indexing
+
+The file named by `-F` contains one row per indexed reference, with its identifier,
+number of matching peptides, total input peptides and percentage matched.
+The companion `<output>_query_summary.tsv` gives the number of matching references
+for each zero-based query index in FASTA order. A peptide below the minimum length
+keeps its index and has zero hits. The [multiindexing GoogleTests](tests/multi_indexing_tests.cpp)
+include examples spanning multiple filters.
+
+User parameters
 ```
 -m Path to input matrix.
 -b Path to blacklist file.

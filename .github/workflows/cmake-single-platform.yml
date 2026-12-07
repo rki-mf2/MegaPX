@@ -6,22 +6,31 @@ on:
   pull_request:
     branches: [ "master" ]
 
-env:
-  BUILD_TYPE: Release
-
 jobs:
   build:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
     steps:
-    - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
-    - name: Configure CMake
-      run: cmake -B ${{github.workspace}}/build -S src -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+      - name: Install coverage toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14 clang llvm zlib1g-dev
 
-    - name: Build
-      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      - name: Build MegaPX and run search tests
+        run: |
+          cmake -S src -B build-search -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_FLAGS=--coverage -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF
+          cmake --build build-search --parallel 2
+          ctest --test-dir build-search --output-on-failure
+          python3 scripts/check_gtest_coverage.py multi_indexing build-search --gcov gcov-14
 
-    - name: Test
-      working-directory: ${{github.workspace}}/build
-      run: ctest -C ${{env.BUILD_TYPE}}
+      - name: Check sequencing coverage with the built search executable
+        run: |
+          cmake -S src_libtorch -B build-sequence -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+            -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG=-O0 \
+            -DCMAKE_CXX_FLAGS="-fprofile-instr-generate -fcoverage-mapping" \
+            -DMEGAPX_TEST_SEARCH_EXECUTABLE="$PWD/build-search/main/megapx"
+          cmake --build build-sequence --target sequence_tests --parallel 2
+          PATH="/usr/bin:$PATH" python3 scripts/check_gtest_coverage.py sequence build-sequence
