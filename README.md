@@ -33,6 +33,8 @@
 * [Installation](#installation)
 * [Tests and CI](#tests)
 * [Cascadia C++ loader](#cascadia-mzml-sequencing)
+* [Real-life example: sequencing, then multi-indexing](#real-life-example)
+* [Acknowledgements and citing Cascadia](#cascadia-citation)
 * [All loader settings](src_libtorch/README.md#complete-command-line-reference)
 * [Python/C++ agreement benchmarks](src_libtorch/README.md#reproduce-all-three-pythonc-benchmarks)
 * [Commands](#commands)
@@ -133,6 +135,13 @@ badges reflect GitHub's status once these files are pushed and Actions runs.
 
 ### Cascadia mzML sequencing
 
+> [!IMPORTANT]
+> Cascadia was developed by the [Noble Lab](https://github.com/Noble-Lab) and is
+> available at [github.com/Noble-Lab/cascadia](https://github.com/Noble-Lab/cascadia).
+> MegaPX only provides a C++/LibTorch loader for their trained models. If you
+> use the sequencing step, please cite Cascadia as described in
+> [Acknowledgements and citing Cascadia](#cascadia-citation).
+
 The optional LibTorch integration provides `--sequence` to sequence an mzML
 file, write matched `.ssl` and peptide FASTA outputs, and optionally forward
 those peptides to `multi_indexing`. The standalone sequencer can be built
@@ -202,6 +211,94 @@ Builds, model weights, raw spectra, predictions, benchmarks and logs are exclude
 by [.gitignore](.gitignore). Source, workflows, configuration examples, tests and
 small reference FASTA/matrix fixtures remain trackable.
 
+### <a name="real-life-example"></a>Real-life example: sequencing, then multi-indexing
+
+**Scenario.** A lab has measured a clinical or environmental sample on an
+Orbitrap/Astral instrument in DIA mode and wants to know which proteins, and
+which close variants of them, the sample contains, without relying on a
+database search alone. The workflow is:
+
+1. Convert the vendor raw file to mzML.
+2. Sequence the spectra *de novo* with Cascadia (`megapx_sequence`) to obtain
+   peptide sequences.
+3. Assign those peptides to a reference protein database (and its mutated
+   _k_-mers) with MegaPX `multi_indexing`.
+
+**Step 1: convert raw data to mzML.** Use
+[ProteoWizard msconvert](https://proteowizard.sourceforge.io/) with peak picking
+on all MS levels:
+
+```bash
+msconvert sample_DIA.raw --mzML --filter "peakPicking vendor msLevel=1-" -o spectra/
+```
+
+**Step 2: prepare the reference database.** Download a reference proteome (for
+example from UniProt). Cascadia predicts leucine for both I and L, so replace
+`I` with `L` in the reference sequences to keep _k_-mers comparable:
+
+```bash
+mkdir -p reference
+curl -L -o reference/proteome.fasta.gz \
+  "https://rest.uniprot.org/uniprotkb/stream?format=fasta&compressed=true&query=proteome:UP000005640"
+gunzip reference/proteome.fasta.gz
+awk '/^>/ {print; next} {gsub(/I/, "L"); print}' \
+  reference/proteome.fasta > reference/proteome_IL.fasta
+```
+
+**Step 3a: sequence and search in one command.** The sequencer writes
+`peptides.fasta` and passes it to `multi_indexing` as the query (`-f`) and
+writes the results to `search.tsv` (`-F`). Pass every other `multi_indexing`
+option after `--`. Use the Astral-tuned model for Astral data and the standard
+model otherwise:
+
+```bash
+./build_libtorch/megapx_sequence \
+  --sequence spectra/sample_DIA.mzML \
+  --model models/cascadia.pt \
+  --out results/sample_DIA \
+  --threads 8 --score-threshold 0.8 \
+  --search --megapx "$PWD/build/main/megapx" -- \
+  -i reference/proteome_IL.fasta -m data/matrix/blosum62 \
+  -q 5 -s 100 -t 15 -Z 0 -a 2 -M 1000 -D 0.85
+```
+
+Results in `results/sample_DIA/`:
+
+| File | Content |
+|---|---|
+| `predictions.ssl` | Accepted Cascadia predictions (spectral-library format) |
+| `peptides.fasta` | The same peptides without modifications; used as the search query |
+| `candidates.tsv` | Every charge candidate, including rejected predictions |
+| `search.tsv`, `search.log` | MegaPX `multi_indexing` assignments and its log |
+| `memory.txt` | Runtime, CPU and peak memory of sequencing and search |
+
+**Step 3b: or run the two steps separately.** This is useful when you want to
+inspect the predictions first, or search the same peptides against several
+databases:
+
+```bash
+# Sequencing only
+./build_libtorch/megapx_sequence \
+  --sequence spectra/sample_DIA.mzML --model models/cascadia.pt \
+  --out results/sample_DIA --threads 8
+
+# Multi-indexing of the de novo peptides against the reference
+./build/main/megapx multi_indexing \
+  -m data/matrix/blosum62 \
+  -i reference/proteome_IL.fasta \
+  -f results/sample_DIA/peptides.fasta \
+  -q 5 -s 100 -t 15 -Z 0 -a 2 -M 1000 -D 0.85 \
+  -F results/sample_DIA/search.tsv --assignment-mode EM
+```
+
+`--assignment-mode EM` resolves peptides shared between homologous proteins (see
+[Multi-Indexing](#mulit-indexing)). It can also be passed after `--` in Step 3a.
+
+Optionally, add `-b blacklist.txt` to `multi_indexing` to exclude reference
+entries listed in the file. For a quick check without real data, run the
+sequencer on a small file with `--limit 64`, which decodes only the first 64
+candidates.
+
 ## <a name="commands"></a>Commands  
 |Subcommand                                                                |Description                                                     |
 |:-------------------------------------------------------------------------|:---------------------------------------------------------------|
@@ -241,11 +338,67 @@ User parameters:
 -F Results file name.
 -D Mapping threshold is used to assign a query as part of the sequence.
 -x Length of peptide before dropping (L = K + x). Default: 1.
+--assignment-mode default|EM  How peptides hitting several references are counted. Default: default.
 
 ```
+
+#### Assignment modes: `default` vs `EM`
+
+Both modes use the same index and the same `-D` threshold, so they find the same candidate
+references for each peptide. They differ only in how a peptide that hits **several** references
+(e.g. a peptide conserved between homologs, strains or orthologs) is counted.
+
+| | `default` | `EM` |
+|---|---|---|
+| Shared peptide | Counted as a full hit for **every** reference passing `-D` | Split between its references according to how well each one is supported |
+| Result per reference | Number of peptides hitting it (a peptide can be counted many times) | Expected number of peptides (every peptide sums to 1) |
+| Homologs without own evidence | Reported, as long as they share a peptide | Lose the shared peptides to the reference with unique support |
+| Per-peptide decision | — | Assigned reference, or `ambiguous` when the evidence is not clear |
+| Best for | Sensitivity, compatibility with earlier results | Databases with many similar proteins (strains, variants, orthologs) |
+
+**Example.** A sample contains protein A. The database contains A and its homolog B. Ten
+peptides are unique to A, and one peptide is found in both. `default` reports A with 11 peptides
+and B with 1, so B appears to be present. `EM` sees that only A has unique peptides, gives the
+shared peptide to A and reports B with about 0.
+
+**How the EM works.**
+1. **Collect candidates.** For each peptide, all references passing `-D` are stored with their
+   k-mer counts, across all IBFs. References with exactly the same evidence (the same peptides
+   with the same counts) cannot be told apart and are merged into one group.
+2. **Start.** Each group gets a starting abundance from its unique peptides (peptides with only
+   this group as candidate), plus a small pseudocount.
+3. **E-step.** Each shared peptide is split between its groups in proportion to
+   `abundance × matched k-mer fraction / length of the group`. Well-supported groups take most of
+   it, and the length term stops long proteins from attracting peptides only because they are long.
+4. **M-step.** Each group's abundance is updated from the peptides it received (unique plus its
+   shares of shared peptides).
+5. **Repeat** steps 3–4 until the abundances no longer change.
+6. **Assign.** A peptide is assigned to a group when its share (posterior) is at least 0.9.
+   Otherwise it is reported as `ambiguous`, e.g. when two present proteins share it equally.
+
+On simulated peptides from homolog-rich databases (coronavirus strains; human, mouse, rat and
+bovine kinases), `EM` raised the precision of the reported proteins from 0.14–0.38 to 0.68–0.94.
+Recall stayed at 0.88–1.00, and the extra runtime was below 0.1 s. Recall drops when a present
+protein shares all its peptides with another present protein. Such proteins cannot be separated
+and are counted under `ambiguous`.
+
+The main output (`-F`) keeps its layout in both modes. With `EM` it holds the expected number of
+peptides per reference; members of a group share the group's value equally. `EM` also writes:
+
+| File | Content |
+|---|---|
+| `<F>_reference_report.tsv` | Group, reference, group size, unique/shared peptides, EM expected and confidently assigned peptides (posterior ≥ 0.9), length-normalised abundance |
+| `<F>_peptide_assignments.tsv` | Per searched peptide: candidate groups (`group:k-mer count:posterior`), assigned group (`-1` if none), posterior, status (`unique`, `resolved`, `ambiguous`, `no_hit`) |
+
+In both modes the percentage in `-F` is relative to the searched peptides (peptides shorter than
+`k + x` are skipped), and `query_index` in `<F>_query_summary.tsv` is the peptide's position in the query FASTA.
 Example use case: 
 ```
 ./megapx multi_indexing -m blosum62 -b blacklist.txt -i input_references.fasta -f input_peptides.fasta -q 5 -s 100 -t 15 -Z 0 -a 2 -M 1000 -F output.log -D 0.85
+```
+With EM assignment:
+```
+./megapx multi_indexing -m blosum62 -b blacklist.txt -i input_references.fasta -f input_peptides.fasta -q 5 -s 100 -t 15 -Z 0 -a 2 -M 1000 -F output.log -D 0.85 --assignment-mode EM
 ```
 ### <a name="stat"></a>MegaPX stat
 Print reference statistics by generating mapping and length files. The last evaluation step uses the mapping file to map each assignment score to the target reference name. 
@@ -366,6 +519,40 @@ IBF classification of a set of peptides against reference database using differe
 ./megapx evaluate -C path/to/output_dir/query_results_algorithm.log -I path/to/output_dir/reference_id_map.log -V path/to/output_dir/evaluation_results.log -f path/to/query.fasta -D peptide_assignment_score -q kmer_size
 ./megapx classification -V path/to/output_dir/evaluation_results.log -T path/to/output_dir/classification_report.txt 
 ```
+
+## <a name="cascadia-citation"></a>Acknowledgements and citing Cascadia
+
+The *de novo* sequencing model used by MegaPX is **Cascadia**, developed by the
+[Noble Lab](https://github.com/Noble-Lab). The original Python implementation,
+the trained checkpoints and the documentation are available at
+[github.com/Noble-Lab/cascadia](https://github.com/Noble-Lab/cascadia) and
+[cascadia.readthedocs.io](https://cascadia.readthedocs.io/en/latest/index.html).
+MegaPX re-implements only the inference loader in C++. All credit for the model,
+its architecture and its training goes to the Cascadia authors. Cascadia is
+released under the
+[Apache-2.0 license](https://github.com/Noble-Lab/cascadia/blob/main/LICENSE).
+
+If you use the sequencing step of MegaPX, please cite Cascadia:
+
+> Sanders, J., Wen, B., Rudnick, P.A. et al. A transformer model for de novo
+> sequencing of data-independent acquisition mass spectrometry data.
+> *Nat Methods* 22, 1447–1453 (2025).
+> [https://doi.org/10.1038/s41592-025-02718-y](https://doi.org/10.1038/s41592-025-02718-y)
+
+```bibtex
+@article{sanders2025cascadia,
+  author  = {Sanders, Justin and Wen, Bo and Rudnick, Paul A. and others},
+  title   = {A transformer model for de novo sequencing of data-independent acquisition mass spectrometry data},
+  journal = {Nature Methods},
+  volume  = {22},
+  pages   = {1447--1453},
+  year    = {2025},
+  doi     = {10.1038/s41592-025-02718-y}
+}
+```
+
+For the peptide assignment step, please also cite MegaPX
+([Bioinformatics, 10.1093/bioinformatics/btag134](https://doi.org/10.1093/bioinformatics/btag134)).
 
 ## <a name="parameters "></a>Parameters  
 ```
